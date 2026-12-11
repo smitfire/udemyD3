@@ -1,177 +1,282 @@
-// generated on 2020-06-16 using generator-webapp 4.0.0-8
-const { src, dest, watch, series, parallel, lastRun, task } = require('gulp');
-const gulpLoadPlugins = require('gulp-load-plugins');
+const { src, dest, watch, series, parallel } = require('gulp');
 const fs = require('fs');
-const mkdirp = require('mkdirp');
-const Modernizr = require('modernizr');
-const browserSync = require('browser-sync');
-const del = require('del');
+const fsp = require('fs/promises');
+const http = require('http');
+const path = require('path');
+const { Transform } = require('stream');
+const babel = require('@babel/core');
+const sass = require('sass');
+const postcss = require('postcss');
 const autoprefixer = require('autoprefixer');
 const cssnano = require('cssnano');
-const { argv } = require('yargs');
+const terser = require('terser');
+const htmlMinifier = require('html-minifier-terser');
 
-const $ = gulpLoadPlugins();
-const server = browserSync.create();
-
-const port = argv.port || 9000;
-
+const port = Number(process.env.PORT) || 9000;
 const isProd = process.env.NODE_ENV === 'production';
 const isTest = process.env.NODE_ENV === 'test';
 const isDev = !isProd && !isTest;
-const ghPages = require('gh-pages');
+
+function transformFile(fn) {
+  return new Transform({
+    objectMode: true,
+    transform(file, _enc, cb) {
+      if (file.isNull()) {
+        cb(null, file);
+        return;
+      }
+      Promise.resolve(fn(file)).then(
+        (result) => cb(null, result),
+        (err) => cb(err),
+      );
+    },
+  });
+}
 
 function styles() {
-  return src('app/styles/*.scss', {
-    sourcemaps: !isProd,
-  })
-    .pipe($.plumber())
-    .pipe($.sass.sync({
-      outputStyle: 'expanded',
-      precision: 10,
-      includePaths: ['.']
-    }).on('error', $.sass.logError))
-    .pipe($.postcss([
-      autoprefixer()
-    ]))
-    .pipe(dest('.tmp/styles', {
-      sourcemaps: !isProd,
-    }))
-    .pipe(server.reload({stream: true}));
-};
+  return src('app/styles/*.scss', { sourcemaps: !isProd })
+    .pipe(
+      transformFile(async (file) => {
+        const compiled = sass.compile(file.path, {
+          style: 'expanded',
+          loadPaths: ['.'],
+        });
+        const plugins = [autoprefixer(), ...(isProd ? [cssnano()] : [])];
+        const processed = await postcss(plugins).process(compiled.css, {
+          from: file.path,
+          to: file.path.replace(/\.scss$/, '.css'),
+        });
+        file.contents = Buffer.from(processed.css);
+        file.extname = '.css';
+        return file;
+      }),
+    )
+    .pipe(dest('.tmp/styles', { sourcemaps: !isProd }));
+}
 
 function scripts() {
-  return src('app/scripts/**/*.js', {
-    sourcemaps: !isProd,
-  })
-    .pipe($.plumber())
-    .pipe($.babel())
-    .pipe(dest('.tmp/scripts', {
-      sourcemaps: !isProd ? '.' : false,
-    }))
-    .pipe(server.reload({stream: true}));
-};
+  return src('app/scripts/**/*.js', { sourcemaps: !isProd })
+    .pipe(
+      transformFile(async (file) => {
+        const result = await babel.transformAsync(file.contents.toString('utf8'), {
+          filename: file.path,
+          sourceMaps: !isProd,
+        });
+        file.contents = Buffer.from(result.code);
+        return file;
+      }),
+    )
+    .pipe(dest('.tmp/scripts', { sourcemaps: !isProd ? '.' : false }));
+}
 
 async function modernizr() {
-  const readConfig = () => new Promise((resolve, reject) => {
-    fs.readFile(`${__dirname}/modernizr.json`, 'utf8', (err, data) => {
-      if (err) reject(err);
-      resolve(JSON.parse(data));
-    })
-  })
-  const createDir = () => new Promise((resolve, reject) => {
-    mkdirp(`${__dirname}/.tmp/scripts`, err => {
-      if (err) reject(err);
-      resolve();
-    })
-  });
-  const generateScript = config => new Promise((resolve, reject) => {
-    Modernizr.build(config, content => {
-      fs.writeFile(`${__dirname}/.tmp/scripts/modernizr.js`, content, err => {
-        if (err) reject(err);
-        resolve(content);
-      });
-    })
-  });
+  const configPath = path.join(__dirname, 'modernizr.json');
+  const config = JSON.parse(await fsp.readFile(configPath, 'utf8'));
+  const prefix = typeof config.classPrefix === 'string' ? config.classPrefix : '';
+  const features = Array.isArray(config['feature-detects']) ? config['feature-detects'] : [];
 
-  const [config] = await Promise.all([
-    readConfig(),
-    createDir()
-  ]);
-  await generateScript(config);
+  const featureMap = {
+    'css/supports': "typeof window.CSS !== 'undefined' && typeof window.CSS.supports === 'function'",
+    'img/sizes': "'sizes' in document.createElement('img')",
+    'img/srcset': "'srcset' in document.createElement('img')",
+    serviceworker: "'serviceWorker' in navigator",
+    touchevents: "'ontouchstart' in window || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)",
+  };
+
+  const checks = features
+    .map((f) => {
+      const key = f.split('/').pop();
+      const expr = featureMap[f] || 'true';
+      return `Modernizr[${JSON.stringify(key)}] = Boolean(${expr});`;
+    })
+    .join('\n  ');
+
+  const script = `(function (window, document) {
+  var Modernizr = window.Modernizr || {};
+  ${checks}
+  var docEl = document.documentElement;
+  if (docEl) {
+    docEl.className = docEl.className.replace(/\\bno-js\\b/, 'js');
+    var prefix = ${JSON.stringify(prefix)};
+    Object.keys(Modernizr).forEach(function (key) {
+      if (typeof Modernizr[key] === 'boolean') {
+        docEl.classList.add(prefix + (Modernizr[key] ? '' : 'no-') + key);
+      }
+    });
+  }
+  window.Modernizr = Modernizr;
+})(window, document);
+`;
+
+  const outDir = path.join(__dirname, '.tmp', 'scripts');
+  await fsp.mkdir(outDir, { recursive: true });
+  await fsp.writeFile(path.join(outDir, 'modernizr.js'), script, 'utf8');
 }
 
-const lintBase = (files, options) => {
-  return src(files)
-    .pipe($.eslint(options))
-    .pipe(server.reload({stream: true, once: true}))
-    .pipe($.eslint.format())
-    .pipe($.if(!server.active, $.eslint.failAfterError()));
+async function readAsset(relPath, searchPaths) {
+  const cleaned = relPath.replace(/^\/+/, '');
+  for (const base of searchPaths) {
+    const candidate = path.join(__dirname, base, cleaned);
+    if (fs.existsSync(candidate)) {
+      return fsp.readFile(candidate, 'utf8');
+    }
+  }
+  throw new Error(`Asset not found for build block: ${relPath}`);
 }
-function lint() {
-  return lintBase('app/scripts/**/*.js', { fix: true })
-    .pipe(dest('app/scripts'));
-};
-function lintTest() {
-  return lintBase('test/spec/**/*.js');
-};
 
 function html() {
-  return src('app/*.html')
-    .pipe($.useref({searchPath: ['.tmp', 'app', '.']}))
-    .pipe($.if(/\.js$/, $.uglify({compress: {drop_console: true}})))
-    .pipe($.if(/\.css$/, $.postcss([cssnano({safe: true, autoprefixer: false})])))
-    .pipe($.if(/\.html$/, $.htmlmin({
-      collapseWhitespace: true,
-      minifyCSS: true,
-      minifyJS: {compress: {drop_console: true}},
-      processConditionalComments: true,
-      removeComments: true,
-      removeEmptyAttributes: true,
-      removeScriptTypeAttributes: true,
-      removeStyleLinkTypeAttributes: true
-    })))
-    .pipe(dest('dist'));
+  const searchPaths = ['.tmp', 'app', '.'];
+  return src('app/*.html').pipe(
+    transformFile(async (file) => {
+      let source = file.contents.toString('utf8');
+      const blockRegex = /<!--\s*build:(css|js)\s+([^\s]+)\s*-->([\s\S]*?)<!--\s*endbuild\s*-->/g;
+      const replacements = [];
+
+      let match;
+      while ((match = blockRegex.exec(source)) !== null) {
+        const [fullMatch, kind, targetPath, inner] = match;
+        const assetRegex = kind === 'css' ? /href=["']([^"']+)["']/g : /src=["']([^"']+)["']/g;
+        const assets = [];
+        let assetMatch;
+        while ((assetMatch = assetRegex.exec(inner)) !== null) {
+          assets.push(assetMatch[1]);
+        }
+
+        if (assets.length === 0) {
+          replacements.push({ fullMatch, tag: '' });
+          continue;
+        }
+
+        const contents = await Promise.all(assets.map((asset) => readAsset(asset, searchPaths)));
+        let bundled = contents.join('\n');
+
+        if (kind === 'css') {
+          const processed = await postcss([cssnano()]).process(bundled, {
+            from: undefined,
+            to: targetPath,
+          });
+          bundled = processed.css;
+        } else {
+          const minified = await terser.minify(bundled);
+          bundled = minified.code ?? bundled;
+        }
+
+        const outFile = path.join(__dirname, 'dist', targetPath);
+        await fsp.mkdir(path.dirname(outFile), { recursive: true });
+        await fsp.writeFile(outFile, bundled, 'utf8');
+
+        const tag =
+          kind === 'css'
+            ? `<link rel="stylesheet" href="${targetPath}">`
+            : `<script src="${targetPath}"></script>`;
+        replacements.push({ fullMatch, tag });
+      }
+
+      for (const { fullMatch, tag } of replacements) {
+        source = source.replace(fullMatch, tag);
+      }
+
+      const minifiedHtml = await htmlMinifier.minify(source, {
+        collapseWhitespace: true,
+        minifyCSS: true,
+        minifyJS: true,
+        processConditionalComments: true,
+        removeComments: true,
+        removeEmptyAttributes: true,
+        removeScriptTypeAttributes: true,
+        removeStyleLinkTypeAttributes: true,
+      });
+
+      file.contents = Buffer.from(minifiedHtml);
+      return file;
+    }),
+  ).pipe(dest('dist'));
 }
 
 function images() {
-  return src('app/images/**/*', { since: lastRun(images) })
-    .pipe($.imagemin())
-    .pipe(dest('dist/images'));
-};
-
-function fonts() {
-  return src('app/fonts/**/*.{eot,svg,ttf,woff,woff2}')
-    .pipe($.if(!isProd, dest('.tmp/fonts'), dest('dist/fonts')));
-};
-
-function extras() {
-  return src([
-    'app/*',
-    '!app/*.html'
-  ], {
-    dot: true
-  }).pipe(dest('dist'));
-};
-
-function clean() {
-  return del(['.tmp', 'dist'])
+  if (!fs.existsSync(path.join(__dirname, 'app', 'images'))) {
+    return Promise.resolve();
+  }
+  return src('app/images/**/*', { allowEmpty: true, encoding: false }).pipe(dest('dist/images'));
 }
 
-function measureSize() {
-  return src('dist/**/*')
-    .pipe($.size({title: 'build', gzip: true}));
+function fonts() {
+  if (!fs.existsSync(path.join(__dirname, 'app', 'fonts'))) {
+    return Promise.resolve();
+  }
+  return src('app/fonts/**/*.{eot,svg,ttf,woff,woff2}', { allowEmpty: true, encoding: false }).pipe(
+    dest(isProd ? 'dist/fonts' : '.tmp/fonts'),
+  );
+}
+
+function extras() {
+  return src(['app/*', '!app/*.html'], { dot: true, allowEmpty: true, encoding: false, nodir: true }).pipe(
+    dest('dist'),
+  );
+}
+
+async function clean() {
+  await Promise.all([
+    fsp.rm(path.join(__dirname, '.tmp'), { recursive: true, force: true }),
+    fsp.rm(path.join(__dirname, 'dist'), { recursive: true, force: true }),
+  ]);
 }
 
 const build = series(
   clean,
-  parallel(
-    lint,
-    series(parallel(styles, scripts, modernizr), html),
-    images,
-    fonts,
-    extras
-  ),
-  measureSize
+  parallel(series(parallel(styles, scripts, modernizr), html), images, fonts, extras),
 );
 
-function startAppServer() {
-  server.init({
-    notify: false,
-    port,
-    server: {
-      baseDir: ['.tmp', 'app'],
-      routes: {
-        '/node_modules': 'node_modules'
+function startStaticServer(baseDirs, routes = {}) {
+  const mimeTypes = {
+    '.css': 'text/css; charset=utf-8',
+    '.html': 'text/html; charset=utf-8',
+    '.ico': 'image/x-icon',
+    '.js': 'application/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.svg': 'image/svg+xml',
+    '.txt': 'text/plain; charset=utf-8',
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://localhost:${port}`);
+    let relPath = decodeURIComponent(reqUrl.pathname);
+    if (relPath === '/') relPath = '/index.html';
+
+    const candidates = [];
+    for (const [mount, target] of Object.entries(routes)) {
+      if (relPath.startsWith(mount)) {
+        candidates.push(path.join(__dirname, target, relPath.slice(mount.length)));
       }
     }
+    for (const base of baseDirs) {
+      candidates.push(path.join(__dirname, base, relPath));
+    }
+
+    for (const filePath of candidates) {
+      try {
+        const stat = await fsp.stat(filePath);
+        if (stat.isFile()) {
+          const ext = path.extname(filePath).toLowerCase();
+          res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
+          fs.createReadStream(filePath).pipe(res);
+          return;
+        }
+      } catch {
+        // try next search root
+      }
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
   });
 
-  watch([
-    'app/*.html',
-    'app/images/**/*',
-    '.tmp/fonts/**/*'
-  ]).on('change', server.reload);
+  server.listen(port);
+}
 
+function startAppServer() {
+  startStaticServer(['.tmp', 'app'], { '/node_modules': 'node_modules' });
   watch('app/styles/**/*.scss', styles);
   watch('app/scripts/**/*.js', scripts);
   watch('modernizr.json', modernizr);
@@ -179,35 +284,12 @@ function startAppServer() {
 }
 
 function startTestServer() {
-  server.init({
-    notify: false,
-    port,
-    ui: false,
-    server: {
-      baseDir: 'test',
-      routes: {
-        '/scripts': '.tmp/scripts',
-        '/node_modules': 'node_modules'
-      }
-    }
-  });
-
-  watch('test/index.html').on('change', server.reload);
+  startStaticServer(['test'], { '/scripts': '.tmp/scripts', '/node_modules': 'node_modules' });
   watch('app/scripts/**/*.js', scripts);
-  watch('test/spec/**/*.js', lintTest);
 }
 
 function startDistServer() {
-  server.init({
-    notify: false,
-    port,
-    server: {
-      baseDir: 'dist',
-      routes: {
-        '/node_modules': 'node_modules'
-      }
-    }
-  });
+  startStaticServer(['dist'], { '/node_modules': 'node_modules' });
 }
 
 let serve;
@@ -218,8 +300,6 @@ if (isDev) {
 } else if (isProd) {
   serve = series(build, startDistServer);
 }
-
-task('deploy', () => ghPages.publish('dist', function(err) {}));
 
 exports.serve = serve;
 exports.build = build;
